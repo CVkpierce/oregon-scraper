@@ -1,0 +1,424 @@
+"""
+Oregon BCD Electrical Contractor Scraper
+Scrapes www4.cbs.state.or.us/exs/all/mylicsearch
+Outputs: oregon_bcd_electrical.xlsx on your Desktop
+
+Install dependencies first:
+    pip install playwright openpyxl
+    playwright install chromium
+    playwright install-deps chromium
+
+Run:
+    python oregon_bcd_scraper.py
+"""
+
+import re
+import time
+import asyncio
+from pathlib import Path
+from collections import defaultdict
+
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment
+from playwright.async_api import async_playwright
+
+# ── Config ────────────────────────────────────────────────────────────────────
+BASE_URL   = "https://www4.cbs.state.or.us/exs/all/mylicsearch/index.cfm"
+SEARCH_URL = BASE_URL + "?fuseaction=search.show_search_loc"
+OUTPUT     = Path.home() / "Desktop" / "oregon_bcd_electrical.xlsx"
+
+# Counties confirmed over 300 records (need city-level sub-queries)
+LARGE_COUNTIES = {
+    "Clackamas", "Clark", "Multnomah", "Washington", "Lane", "Marion",
+    "Deschutes", "Linn", "Jackson", "Benton", "Douglas", "Yamhill",
+    "Umatilla", "Cowlitz", "Columbia", "Polk", "Josephine", "Crook"
+}
+
+# All Oregon counties (plus neighboring WA counties that appear in BCD data)
+ALL_COUNTIES = [
+    "Baker","Benton","Clackamas","Clatsop","Columbia","Coos","Crook","Curry",
+    "Deschutes","Douglas","Gilliam","Grant","Harney","Hood River","Jackson",
+    "Jefferson","Josephine","Klamath","Lake","Lane","Lincoln","Linn","Malheur",
+    "Marion","Morrow","Multnomah","Polk","Sherman","Tillamook","Umatilla",
+    "Union","Wallowa","Wasco","Washington","Wheeler","Yamhill",
+]
+
+# ── Parsers ───────────────────────────────────────────────────────────────────
+NAME_SUFFIXES = {'JR','SR','II','III','IV','V','ESQ'}
+
+def parse_owner_name(raw):
+    if not raw: return '', ''
+    parts = raw.strip().split()
+    parts = [p for p in parts if p.upper() not in NAME_SUFFIXES]
+    if len(parts) >= 3:
+        parts = [p for i,p in enumerate(parts)
+                 if not (len(p)==1 and 0 < i < len(parts)-1)]
+    if len(parts) >= 2:
+        return parts[0].title(), parts[-1].title()
+    return raw.title(), ''
+
+def fmt_phone(raw):
+    if not raw: return ''
+    digits = re.sub(r'\D', '', raw)
+    if len(digits) == 10: return f'+1{digits}'
+    if len(digits) == 11 and digits[0] == '1': return f'+{digits}'
+    return raw.strip()
+
+def parse_csz(text):
+    """Parse 'PORTLAND, OR 97206' -> city, state, zip"""
+    m = re.search(r'([A-Z][A-Z\s\-]+),\s*([A-Z]{2})\s+(\d{5})', text)
+    if m:
+        return m.group(1).strip().title(), m.group(2), m.group(3)
+    return '', '', ''
+
+def parse_blocks(html):
+    """Extract all licensee records from a results page."""
+    records = []
+    # Split on licensee card divs
+    pattern = r'<div class="row(?:\s+border-bottom[^"]*)?(?:\s+pt-3\s+pb-3)">'
+    blocks = re.split(pattern, html)
+
+    for block in blocks[1:]:
+        r = {}
+
+        # Business name
+        m = re.search(r'<h3>([^<]+)</h3>', block)
+        if not m: continue
+        r['business_name'] = re.sub(r'&amp;', '&', m.group(1).strip()).title()
+
+        # Full address block (first 600 chars has address)
+        addr_chunk = block[:600]
+
+        # Phone
+        m_phone = re.search(r'\((\d{3})\)\s*(\d{3})-(\d{4})', addr_chunk)
+        r['phone'] = fmt_phone(m_phone.group(0)) if m_phone else ''
+
+        # City/State/Zip
+        m_csz = re.search(r'([A-Z][A-Z\s]+),\s*OR\s+(\d{5})', addr_chunk)
+        if m_csz:
+            r['city']  = m_csz.group(1).strip().title()
+            r['state'] = 'OR'
+            r['zip']   = m_csz.group(2)
+        else:
+            r['city'] = r['state'] = r['zip'] = ''
+
+        # Street address
+        street_matches = re.findall(r'<div class="row">(\d+[^<]{3,60})</div>', addr_chunk)
+        r['address'] = street_matches[0].strip().title() if street_matches else ''
+
+        # Business Owner
+        m_owner = re.search(r'<b>Business Owner:</b>\s*([^<]+)<', block)
+        if m_owner:
+            raw_owner = re.sub(r'&#x[0-9a-fA-F]+;', '', m_owner.group(1)).strip()
+            r['owner_raw'] = raw_owner.title()
+            r['fn'], r['ln'] = parse_owner_name(raw_owner)
+        else:
+            r['owner_raw'] = r['fn'] = r['ln'] = ''
+
+        # License number
+        m_lic = re.search(r'<b>License/Registration No:</b>\s*([^<]+)<', block)
+        r['license_number'] = m_lic.group(1).strip() if m_lic else ''
+
+        # License type
+        m_type = re.search(r'<b>License Type:</b>\s*([^<]+)<', block)
+        r['license_type'] = re.sub(r'&#x[0-9a-fA-F]+;', '/', m_type.group(1).strip()) if m_type else ''
+
+        records.append(r)
+    return records
+
+def get_total(html):
+    m = re.search(r'Displaying\s+\d+\s+-\s+\d+\s+\((\d+)\s+total\)', html)
+    return int(m.group(1)) if m else 0
+
+# ── Scraper ───────────────────────────────────────────────────────────────────
+async def submit_search(page, county, city=''):
+    """Submit the location search form and return the result page HTML."""
+    await page.goto(SEARCH_URL, wait_until='domcontentloaded')
+    await page.wait_for_timeout(800)
+
+    # Select profession: Electrical (checkbox value 1|-1|Electrical)
+    # The form uses checkboxes for profession selection
+    try:
+        # Uncheck all profession checkboxes first
+        checkboxes = await page.query_selector_all('input[type="checkbox"]')
+        for cb in checkboxes:
+            if await cb.is_checked():
+                await cb.uncheck()
+
+        # Check Electrical
+        elec_cb = await page.query_selector('input[value*="Electrical"]')
+        if elec_cb:
+            await elec_cb.check()
+    except Exception:
+        pass
+
+    # Select county
+    try:
+        county_select = await page.query_selector('select[name="list_county"]')
+        if county_select:
+            await county_select.select_option(label=county)
+    except Exception:
+        try:
+            await page.select_option('select[name="list_county"]', label=county)
+        except Exception:
+            pass
+
+    # Enter city if provided
+    if city:
+        try:
+            city_input = await page.query_selector('input[name="search_city"]')
+            if city_input:
+                await city_input.fill(city)
+        except Exception:
+            pass
+
+    # Submit
+    try:
+        submit_btn = await page.query_selector('input[type="submit"], button[type="submit"]')
+        if submit_btn:
+            await submit_btn.click()
+        else:
+            await page.keyboard.press('Enter')
+    except Exception:
+        pass
+
+    await page.wait_for_load_state('domcontentloaded')
+    await page.wait_for_timeout(1000)
+    return await page.content()
+
+
+async def scrape_all_pages(page, first_html, county, city=''):
+    """Given the first page of results, scrape all subsequent pages."""
+    all_records = parse_blocks(first_html)
+    total = get_total(first_html)
+
+    label = f"{county}/{city}" if city else county
+    print(f"    {label}: {total} records", end='', flush=True)
+
+    if total == 0:
+        print()
+        return []
+
+    if total >= 300:
+        print(f" ⚠️  AT CAP — may be incomplete")
+    else:
+        print()
+
+    # Paginate — pages are i=1, i=26, i=51...
+    start = 26
+    while start <= total and start <= 300:
+        # Build paginated URL from current page's links
+        content = await page.content()
+        # Find next page link
+        m_next = re.search(
+            rf'href="([^"]*i={start}[^"]*get_loc_results[^"]*)"',
+            content
+        )
+        if m_next:
+            next_url = "https://www4.cbs.state.or.us/exs/all/mylicsearch/" + \
+                       m_next.group(1).replace('&amp;', '&')
+            await page.goto(next_url, wait_until='domcontentloaded')
+            await page.wait_for_timeout(600)
+            html = await page.content()
+            batch = parse_blocks(html)
+            all_records.extend(batch)
+            print(f"      page {start//25 + 1}: +{len(batch)} records")
+        else:
+            break
+        start += 25
+
+    return all_records
+
+
+async def get_cities_for_county(page, county):
+    """Get unique cities in a county by checking the first result page."""
+    html = await submit_search(page, county)
+    # Extract all city names from results
+    cities = set(re.findall(r'([A-Z][A-Z\s]+),\s*OR\s+\d{5}', html))
+    return [c.strip().title() for c in cities if c.strip()]
+
+
+async def main():
+    all_records = []
+    seen_licenses = set()
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        context = await browser.new_context(
+            user_agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                       'AppleWebKit/537.36 (KHTML, like Gecko) '
+                       'Chrome/120.0.0.0 Safari/537.36'
+        )
+        page = await context.new_page()
+
+        print("=" * 60)
+        print("Oregon BCD Electrical Contractor Scraper")
+        print("=" * 60)
+
+        for county in ALL_COUNTIES:
+            print(f"\n[{county}]")
+
+            if county in LARGE_COUNTIES:
+                # First pass: get all cities in this county
+                print(f"  Large county — querying by city...")
+                try:
+                    first_html = await submit_search(page, county)
+                    total = get_total(first_html)
+                    if total == 0:
+                        continue
+
+                    # Get cities from first page
+                    cities_raw = re.findall(
+                        r'([A-Z][A-Z\s\-]+),\s*OR\s+\d{5}',
+                        first_html
+                    )
+                    cities = sorted(set(c.strip().title() for c in cities_raw))
+
+                    if not cities:
+                        # Fall back to scraping all pages even if capped
+                        records = await scrape_all_pages(page, first_html, county)
+                        for r in records:
+                            if r.get('license_number') and r['license_number'] not in seen_licenses:
+                                seen_licenses.add(r['license_number'])
+                                r['county'] = county
+                                all_records.append(r)
+                        continue
+
+                    print(f"  Cities found: {cities}")
+
+                    for city in cities:
+                        try:
+                            city_html = await submit_search(page, county, city)
+                            city_records = await scrape_all_pages(
+                                page, city_html, county, city
+                            )
+                            for r in city_records:
+                                if r.get('license_number') and \
+                                   r['license_number'] not in seen_licenses:
+                                    seen_licenses.add(r['license_number'])
+                                    r['county'] = county
+                                    all_records.append(r)
+                            await asyncio.sleep(0.5)
+                        except Exception as e:
+                            print(f"    Error on {city}: {e}")
+
+                except Exception as e:
+                    print(f"  Error on {county}: {e}")
+
+            else:
+                # Small county — one query, paginate
+                try:
+                    first_html = await submit_search(page, county)
+                    records = await scrape_all_pages(page, first_html, county)
+                    for r in records:
+                        if r.get('license_number') and \
+                           r['license_number'] not in seen_licenses:
+                            seen_licenses.add(r['license_number'])
+                            r['county'] = county
+                            all_records.append(r)
+                    await asyncio.sleep(0.5)
+                except Exception as e:
+                    print(f"  Error: {e}")
+
+        await browser.close()
+
+    print(f"\n{'='*60}")
+    print(f"Total unique records scraped: {len(all_records):,}")
+
+    # ── Filter owner license types ─────────────────────────────────────────
+    OWNER_TYPES = {
+        'C-Electrical Contractor',
+        'LHR-Ltd Maint Contractor HVAC/R',
+        'CLE-Ltd Energy Contractor',
+        'LMS-Ltd Maint Spec Contractor',
+        'CRE-Restricted Energy Contractor',
+        'CPI-Ltd Pump Install Spec Contractor',
+        'LR-Ltd Residential',
+        'CLS-Ltd Sign Contractor',
+        'CLR-Ltd Renewable Energy Contractor',
+        'EC-Elevator Elec Contractor',
+    }
+
+    owners    = [r for r in all_records if r.get('license_type','') in OWNER_TYPES]
+    employees = [r for r in all_records if r.get('license_type','') not in OWNER_TYPES]
+
+    print(f"Owner-type records:    {len(owners):,}")
+    print(f"Employee-type records: {len(employees):,}")
+
+    # ── Write Excel ────────────────────────────────────────────────────────
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    NAVY  = 'FF1A3A5C'
+    GOLD  = 'FFC9A84C'
+    GRAY  = 'FFD9D9D9'
+    GREEN = 'FF3B6D11'
+    WHITE = 'FFFFFFFF'
+
+    def hf(color): return PatternFill(start_color=color, end_color=color, fill_type='solid')
+    def font(bold=False, color='FF111827', italic=False):
+        return Font(name='Arial', bold=bold, color=color, size=10, italic=italic)
+
+    META_COLS   = ['phone','fn','ln','ct','st','zip','country']
+    REF_COLS    = ['_business_name','_owner_name','_license_number',
+                   '_license_type','_address','_county','_expiration']
+    COL_WIDTHS  = {'phone':18,'fn':14,'ln':16,'ct':18,'st':6,'zip':10,'country':9}
+
+    def write_sheet(wb, title, rows, tab_color):
+        ws = wb.create_sheet(title=title)
+        ws.sheet_properties.tabColor = tab_color
+        ordered = META_COLS + REF_COLS
+
+        # Header
+        for ci, col in enumerate(ordered, 1):
+            cell = ws.cell(row=1, column=ci, value=col)
+            is_meta = col.startswith('_')
+            cell.fill = hf(GRAY) if is_meta else hf(NAVY)
+            cell.font = font(italic=True, color='FF666666') if is_meta \
+                        else font(bold=True, color=WHITE)
+            cell.alignment = Alignment(horizontal='left', vertical='center')
+
+        # Data
+        for ri, r in enumerate(rows, 2):
+            row_data = {
+                'phone':            r.get('phone',''),
+                'fn':               r.get('fn',''),
+                'ln':               r.get('ln',''),
+                'ct':               r.get('city',''),
+                'st':               r.get('state','OR'),
+                'zip':              r.get('zip',''),
+                'country':          'US',
+                '_business_name':   r.get('business_name',''),
+                '_owner_name':      r.get('owner_raw',''),
+                '_license_number':  r.get('license_number',''),
+                '_license_type':    r.get('license_type',''),
+                '_address':         r.get('address',''),
+                '_county':          r.get('county',''),
+                '_expiration':      '',
+            }
+            for ci, col in enumerate(ordered, 1):
+                cell = ws.cell(row=ri, column=ci, value=row_data.get(col,''))
+                is_meta = col.startswith('_')
+                cell.font = font(italic=True, color='FF666666') if is_meta \
+                            else font()
+                cell.alignment = Alignment(horizontal='left')
+
+        # Column widths
+        for ci, col in enumerate(ordered, 1):
+            ws.column_dimensions[
+                openpyxl.utils.get_column_letter(ci)
+            ].width = COL_WIDTHS.get(col, 24 if col.startswith('_') else 16)
+
+        ws.freeze_panes = 'A2'
+        print(f"  Sheet '{title}': {len(rows):,} rows")
+
+    write_sheet(wb, 'Owners (Advertising)',   owners,    '1A3A5C')
+    write_sheet(wb, 'Employees (Recruiting)', employees, '3B6D11')
+
+    wb.save(OUTPUT)
+    print(f"\n✅ Saved to: {OUTPUT}")
+    print("\nBring this file back to Claude for Meta upload formatting.")
+
+
+if __name__ == '__main__':
+    asyncio.run(main())
